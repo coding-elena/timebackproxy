@@ -2,7 +2,7 @@
 
 *Turn back time. Browse the past.*
 
-Current version: **1.0.8**. Check with `python3 timebackproxy.py --version`.
+Current version: **1.1.20**. Check with `python3 timebackproxy.py --version`.
 
 A small, standalone archive-only HTTP proxy for retro computers and browsers. Browse historical websites using their original addresses, without requiring the browser to support modern HTTPS.
 
@@ -14,7 +14,7 @@ TimeBackProxy retrieves pages from the [Wayback Machine](https://web.archive.org
 - Internet access to the archive servers.
 - A browser supporting HTTP, or a modem emulator such as wifitcpser.
 
-No third-party Python packages or configuration files are required.
+No third-party packages are required for ordinary proxy use. Image conversion and glyph tests require Pillow (`python3 -m pip install Pillow`). No configuration file is required.
 
 ## Quick start
 
@@ -46,6 +46,8 @@ Press Ctrl+C to stop the proxy.
 | `--info` | Off | Show the actual Wayback capture date on HTML pages with a valid capture timestamp. |
 | `--textmode` | Off | Simplify HTML for text-only browsers such as LMB and Lynx, converting visible text to ASCII. |
 | `--petscii` | Off | Use PETSCII-compatible display substitutions; requires `--textmode`. |
+| `--img-to-text [WIDTH]` | Off (39 when enabled) | Convert opened images to character art; optional width 1–256. |
+| `--glyph-test [IMAGE]` | Off | Return a local sample image on every request. |
 | `--version` | | Show the version and exit. |
 | `-h`, `--help` | | Show command-line help. |
 
@@ -130,7 +132,7 @@ Text mode is intended for simple browsers and serial terminals, including C64 li
 - Decodes HTML entities, transliterates accented characters and replaces unsupported characters with `?`.
 - Produces ASCII HTML with retained CRLF line breaks, escaping reserved markup characters as needed.
 
-It is simplified HTML, not a plain-text renderer or a security sanitizer. Binary resources are not converted to ASCII.
+It is simplified HTML, not a plain-text renderer or a security sanitizer. Binary resources are unchanged unless optional image conversion is enabled.
 
 ### ASCII and PETSCII character conversion
 
@@ -142,7 +144,7 @@ python3 timebackproxy.py --textmode
 python3 timebackproxy.py --textmode --petscii
 ```
 
-Without `--textmode`, character conversion is disabled (normal archive URL rewriting still applies). Using `--petscii` alone is an argument error. Conversion applies to HTML and XHTML GET responses, not standalone plain-text or binary resources.
+Without `--textmode`, character conversion is disabled (normal archive URL rewriting still applies). Using `--petscii` alone is an argument error. Conversion applies to HTML and XHTML GET responses, not standalone plain-text or binary resources except for optional image conversion.
 
 | Original | ASCII mode | PETSCII mode |
 | --- | --- | --- |
@@ -177,6 +179,30 @@ Dollar-prefixed hexadecimal values denote single transmitted bytes, not literal 
 4. Convert visible text with `terminal_text(value, petscii=False)`, using `ASCII_MAP` or `PETSCII_MAP` in one translation pass, followed by NFKD normalization and printable ASCII filtering.
 5. Escape reserved HTML characters. Process attributes separately: non-ASCII URL characters are percent-encoded, and PETSCII display substitutions do not modify links or form attributes.
 6. Serialize ASCII HTML, optionally insert snapshot information, normalize retained line endings to CRLF and calculate the final `Content-Length`.
+
+## Image-to-text conversion and glyph testing
+
+`--img-to-text [WIDTH]` enables on-demand GIF, JPEG and PNG conversion. The default width is 39 characters for LMB; specify 80 for an 80-column browser (accepted range: 1–256). Normal use requires `--textmode --petscii` and Pillow. Height is proportional, with no 20-row crop; oversized images are rejected by safety limits. Only the first frame is used. Output is escaped ASCII HTML in a `pre` element with CRLF line endings; glyphs are below $7F. Actual display depends on the client font and character mapping.
+
+```sh
+python3 -m pip install Pillow
+python3 timebackproxy.py --textmode --petscii --img-to-text
+python3 timebackproxy.py --textmode --petscii --img-to-text 80
+```
+
+Images are not downloaded while parsing pages. Image labels have source links, followed by the original surrounding link when present. Opening the source requests conversion. Image requests advertise supported image MIME types and use a remembered parent page as Referer when missing; OoCities uses the archive-side HTTPS parent URL, with the image directory as fallback. Path case is preserved.
+
+Photographs use a density ramp, percentile normalization, gamma 0.85 and smoothing. Graphics use bitmap/edge/density matching, automatic bright-background inversion and contrast stretching. Classification is heuristic. The C64 glyph palette is designed for LMB; other browsers may render differently.
+
+Keep `--glyph-test [IMAGE]` available for future tests. Every request returns the local converted sample, without contacting archives. Without a filename it uses built-in geometric shapes. The width is selected by `--img-to-text`; the normal textmode/petscii flags are not required in test mode.
+
+```sh
+python3 timebackproxy.py --glyph-test
+python3 timebackproxy.py --glyph-test scan02.jpg
+python3 timebackproxy.py --glyph-test now9.gif --img-to-text 80
+```
+
+Reference images: `scan02.jpg` (photograph) and `now9.gif` (Netscape logo). Remove `--glyph-test` for ordinary browsing. Test changes alone do not increment the production version.
 
 ## Using wifitcpser and VICE
 

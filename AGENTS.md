@@ -6,13 +6,13 @@ This document describes the current `timebackproxy.py` implementation and establ
 
 ## Versioning
 
-Current version: `1.0.8`. The current source uses literal version strings in the startup banner, `--version`, HTTP Server and upstream User-Agent headers. Keep these synchronized when releasing. Use semantic versioning for future releases and synchronize the README and this guide when releasing. Do not change HTTP protocol version when bumping the application version.
+Current version: `1.1.20`. The current source uses literal version strings in the startup banner, `--version`, HTTP Server and upstream User-Agent headers. Keep these synchronized when releasing. Do not increment the version for diagnostic-only changes. Use semantic versioning for future releases and synchronize the README and this guide when releasing. Do not change HTTP protocol version when bumping the application version.
 
 ## 1. Purpose and constraints
 
 TimeBackProxy is an archive-only HTTP proxy for vintage computers and browsers. Clients request original website URLs; the proxy retrieves archived content over HTTPS and returns ordinary HTTP/1.0 responses. The client does not need modern TLS, archive-specific URLs or JavaScript.
 
-Preserve Python 3.8+ compatibility, standard-library-only dependencies, a standalone script, and command-line configuration. Do not introduce a live-web fallback, mandatory configuration file, database or browser engine. Prefer simple, small changes compatible with low-memory retro clients.
+Preserve Python 3.8+ compatibility, standard-library-only dependencies for ordinary proxy use (Pillow is optional for image conversion and glyph tests), a standalone script, and command-line configuration. Do not introduce a live-web fallback, mandatory configuration file, database or browser engine. Prefer simple, small changes compatible with low-memory retro clients.
 
 ## 2. Architecture
 
@@ -95,7 +95,7 @@ The `id_` modifier requests raw replay. `REPLAY` recognizes absolute HTTP(S) Way
 ```http
 HTTP/1.0 302 Found
 Location: http://www.example.org/
-Server: TimeBackProxy/1.0.8
+Server: TimeBackProxy/1.1.20
 Date: <current HTTP date>
 Content-Length: 0
 
@@ -179,7 +179,7 @@ upstream bytes -> optional OoCities footer removal -> rewrite -> charset decodin
 
 `ASCII_MAP` contains common substitutions; `PETSCII_MAP` inherits it and overrides glyph-specific entries. The precomputed translation tables are applied exactly once, before NFKD and filtering. Never apply the backslash substitution after converting the pound sign. Map underscore to byte 0x64 (ASCII d); map braces to parentheses and tilde to two apostrophes.
 
-Use `terminal_attribute()` separately: href/action and iframe src use percent encoding for characters outside printable ASCII; other attributes are preserved and escaped, with non-ASCII characters serialized as numeric references. Do not apply display mappings to URLs or form attributes. Text mode applies only to HTML/XHTML GET responses; binary data and normal mode retain their existing handling.
+Use `terminal_attribute()` separately: href/action and iframe src use percent encoding for characters outside printable ASCII; other attributes are preserved and escaped, with non-ASCII characters serialized as numeric references. Do not apply display mappings to URLs or form attributes. Text mode applies only to HTML/XHTML GET responses; binary data and normal mode retain their existing handling except for optional image conversion.
 
 Example (illustrative):
 
@@ -195,6 +195,30 @@ becomes:
 ```
 
 The parser is intentionally lightweight, not a browser or a security-grade HTML sanitizer. Malformed nesting can affect skip behavior. It does not repair arbitrary HTML, execute JavaScript, or guarantee that all preserved links/forms work. POST forms can be retained in markup but the proxy does not implement POST. URL attributes are percent-encoded using UTF-8 for non-ASCII characters; this is not a guarantee of lossless handling of legacy encodings or internationalized hostnames. Other non-ASCII attribute characters are emitted as numeric HTML references.
+
+## Image-to-text conversion and glyph testing
+
+`--img-to-text [WIDTH]` enables on-demand GIF, JPEG and PNG conversion. The default width is 39 characters for LMB; specify 80 for an 80-column browser (accepted range: 1–256). Normal use requires `--textmode --petscii` and Pillow. Height is proportional, with no 20-row crop; oversized images are rejected by safety limits. Only the first frame is used. Output is escaped ASCII HTML in a `pre` element with CRLF line endings; glyphs are below $7F. Actual display depends on the client font and character mapping.
+
+```sh
+python3 -m pip install Pillow
+python3 timebackproxy.py --textmode --petscii --img-to-text
+python3 timebackproxy.py --textmode --petscii --img-to-text 80
+```
+
+Images are not downloaded while parsing pages. Image labels have source links, followed by the original surrounding link when present. Opening the source requests conversion. Image requests advertise supported image MIME types and use a remembered parent page as Referer when missing; OoCities uses the archive-side HTTPS parent URL, with the image directory as fallback. Path case is preserved.
+
+Photographs use a density ramp, percentile normalization, gamma 0.85 and smoothing. Graphics use bitmap/edge/density matching, automatic bright-background inversion and contrast stretching. Classification is heuristic. The C64 glyph palette is designed for LMB; other browsers may render differently.
+
+Keep `--glyph-test [IMAGE]` available for future tests. Every request returns the local converted sample, without contacting archives. Without a filename it uses built-in geometric shapes. The width is selected by `--img-to-text`; the normal textmode/petscii flags are not required in test mode.
+
+```sh
+python3 timebackproxy.py --glyph-test
+python3 timebackproxy.py --glyph-test scan02.jpg
+python3 timebackproxy.py --glyph-test now9.gif --img-to-text 80
+```
+
+Reference images: `scan02.jpg` (photograph) and `now9.gif` (Netscape logo). Remove `--glyph-test` for ordinary browsing. Test changes alone do not increment the production version.
 
 ## 10. Snapshot information
 
@@ -217,6 +241,8 @@ Invalid ordinary URLs, archive routing failures, redirect loops, network errors,
 7. Update README.md for user-visible changes and this guide for architecture changes. Report changed functions, tests actually run and remaining limitations. Never claim a live test that was not performed.
 
 ## 13. Regression checklist
+
+- Image conversion: test 39 and 80 columns, proportional height, ASCII glyph range, both reference images, optional Pillow compatibility, image Referer and Accept headers, and local glyph-test GET/HEAD responses. Verify invalid widths are rejected.
 
 When modifying the relevant subsystem, test:
 

@@ -90,7 +90,7 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def fetch(url, method, timeout, log=None):
+def fetch(url, method, timeout, log=None, referer=None, accept=None):
     # Bypass environment-configured proxies for upstream archive requests.
     opener = build_opener(ProxyHandler({}), NoRedirect())
     # OoCities may reject TLS 1.3 negotiation; pin its context to TLS 1.2 with certificate verification intact.
@@ -114,8 +114,14 @@ def fetch(url, method, timeout, log=None):
             log('Archive TLS: TLS 1.2 (OoCities)')
         try:
             # Request uncompressed content so the body can be rewritten directly.
-            response = selected_opener.open(Request(url, method=method, headers={
-                'User-Agent': 'TimeBackProxy/1.0.8', 'Accept-Encoding': 'identity'}), timeout=timeout)
+            headers = {'User-Agent': 'TimeBackProxy/1.1.20', 'Accept-Encoding': 'identity'}
+            if referer:
+                headers['Referer'] = referer
+                if log:
+                    log('Upstream Referer: %s', referer)
+            if accept:
+                headers['Accept'] = accept
+            response = selected_opener.open(Request(url, method=method, headers=headers), timeout=timeout)
         except HTTPError as exc:
             # Keep HTTP error responses available for normal status and redirect processing.
             response = exc
@@ -185,6 +191,7 @@ class SnapshotCache:
         self.dates = {}
         self.selected = None
         self.last_url = None
+        self.image_pages = {}
         self.generation = 0
         self.lock = Lock()
 
@@ -202,6 +209,7 @@ class SnapshotCache:
             # Changing the date invalidates cached host preferences and in-flight updates.
             self.selected = date
             self.dates.clear()
+            self.image_pages.clear()
             self.generation += 1
             return self.last_url
 
@@ -210,6 +218,18 @@ class SnapshotCache:
             # Do not let a request started before a date change replace the last page.
             if generation == self.generation:
                 self.last_url = url
+
+    def image_page(self, url):
+        with self.lock:
+            return self.image_pages.get(original(url))
+
+    def register_images(self, urls, page, generation, archive_page=None):
+        with self.lock:
+            if generation == self.generation:
+                for url in urls:
+                    self.image_pages[original(url)] = (page, archive_page)
+                while len(self.image_pages) > 4096:
+                    del self.image_pages[next(iter(self.image_pages))]
 
     def remember(self, replay, generation=None):
         match = REPLAY.match(replay)
@@ -245,7 +265,7 @@ def prepend_snapshot_info(data, response):
     date = snapshot_date(response)
     if date == 'Unknown':
         return data
-    info = ('TimeBackProxy snapshot: ' + date + '<br>').encode('ascii')
+    info = ('Back to snapshot: ' + date + '<br>').encode('ascii')
     match = re.search(rb'<body\b(?:[^>"\']|"[^"]*"|\'[^\']*\')*>', data, re.I)
     if not match:
         match = re.search(rb'</head\s*>', data, re.I)
@@ -297,11 +317,228 @@ def terminal_attribute(value, url=False):
     return value
 
 
+# C64 lowercase/uppercase masks sampled from the supplied charset image.
+# Keys are incoming ASCII bytes as rendered by LMB, not raw screen codes.
+GRAPHICS = {
+    ' ': (0, 0, 0, 0, 0, 0, 0, 0),
+    '!': (24, 24, 24, 24, 0, 0, 24, 0),
+    '"': (102, 102, 102, 0, 0, 0, 0, 0),
+    '#': (102, 102, 255, 102, 255, 102, 102, 0),
+    '$': (24, 62, 96, 60, 6, 124, 24, 0),
+    '%': (98, 102, 12, 24, 48, 102, 70, 0),
+    '&': (60, 102, 60, 56, 103, 102, 63, 0),
+    "'": (6, 12, 24, 0, 0, 0, 0, 0),
+    '(': (12, 24, 48, 48, 48, 24, 12, 0),
+    ')': (48, 24, 12, 12, 12, 24, 48, 0),
+    '*': (0, 102, 60, 255, 60, 102, 0, 0),
+    '+': (0, 24, 24, 126, 24, 24, 0, 0),
+    ',': (0, 0, 0, 0, 0, 24, 24, 48),
+    '-': (0, 0, 0, 126, 0, 0, 0, 0),
+    '.': (0, 0, 0, 0, 0, 24, 24, 0),
+    '/': (0, 3, 6, 12, 24, 48, 96, 0),
+    '0': (60, 102, 110, 118, 102, 102, 60, 0),
+    '1': (24, 24, 56, 24, 24, 24, 126, 0),
+    '2': (60, 102, 6, 12, 48, 96, 126, 0),
+    '3': (60, 102, 6, 28, 6, 102, 60, 0),
+    '4': (6, 14, 30, 102, 127, 6, 6, 0),
+    '5': (126, 96, 124, 6, 6, 102, 60, 0),
+    '6': (60, 102, 96, 124, 102, 102, 60, 0),
+    '7': (126, 102, 12, 24, 24, 24, 24, 0),
+    '8': (60, 102, 102, 60, 102, 102, 60, 0),
+    '9': (60, 102, 102, 62, 6, 102, 60, 0),
+    ':': (0, 0, 24, 0, 0, 24, 0, 0),
+    ';': (0, 0, 24, 0, 0, 24, 24, 48),
+    '<': (14, 24, 48, 96, 48, 24, 14, 0),
+    '=': (0, 0, 126, 0, 126, 0, 0, 0),
+    '>': (112, 24, 12, 6, 12, 24, 112, 0),
+    '?': (60, 102, 6, 12, 24, 0, 24, 0),
+    '@': (60, 102, 110, 110, 96, 98, 60, 0),
+    'A': (24, 60, 102, 126, 102, 102, 102, 0),
+    'B': (124, 102, 102, 124, 102, 102, 124, 0),
+    'C': (60, 102, 96, 96, 96, 102, 60, 0),
+    'D': (120, 108, 102, 102, 102, 108, 120, 0),
+    'E': (126, 96, 96, 120, 96, 96, 126, 0),
+    'F': (126, 96, 96, 120, 96, 96, 96, 0),
+    'G': (60, 102, 96, 110, 102, 102, 60, 0),
+    'H': (102, 102, 102, 126, 102, 102, 102, 0),
+    'I': (60, 24, 24, 24, 24, 24, 60, 0),
+    'J': (30, 12, 12, 12, 12, 108, 56, 0),
+    'K': (102, 108, 120, 112, 120, 108, 102, 0),
+    'L': (96, 96, 96, 96, 96, 96, 126, 0),
+    'M': (99, 119, 127, 107, 99, 99, 99, 0),
+    'N': (102, 118, 126, 126, 110, 102, 102, 0),
+    'O': (60, 102, 102, 102, 102, 102, 60, 0),
+    'P': (124, 102, 102, 124, 96, 96, 96, 0),
+    'Q': (60, 102, 102, 102, 102, 60, 14, 0),
+    'R': (124, 102, 102, 124, 120, 108, 102, 0),
+    'S': (60, 102, 96, 60, 6, 102, 60, 0),
+    'T': (126, 24, 24, 24, 24, 24, 24, 0),
+    'U': (102, 102, 102, 102, 102, 102, 60, 0),
+    'V': (102, 102, 102, 102, 102, 60, 24, 0),
+    'W': (99, 99, 99, 107, 127, 119, 99, 0),
+    'X': (102, 102, 60, 24, 60, 102, 102, 0),
+    'Y': (102, 102, 102, 60, 24, 24, 24, 0),
+    'Z': (126, 6, 12, 24, 48, 96, 126, 0),
+    '[': (60, 48, 48, 48, 48, 48, 60, 0),
+    '\\': (192, 192, 48, 48, 192, 192, 48, 48),
+    ']': (60, 12, 12, 12, 12, 12, 60, 0),
+    '^': (24, 60, 126, 24, 24, 24, 24, 0),
+    '_': (0, 24, 48, 126, 48, 24, 0, 0),
+    'a': (0, 0, 60, 6, 62, 102, 62, 0),
+    'b': (0, 96, 96, 124, 102, 102, 124, 0),
+    'c': (0, 0, 60, 96, 96, 96, 60, 0),
+    'd': (0, 6, 6, 62, 102, 102, 62, 0),
+    'e': (0, 0, 60, 102, 126, 96, 60, 0),
+    'f': (0, 14, 24, 62, 24, 24, 24, 0),
+    'g': (0, 0, 62, 102, 102, 62, 6, 124),
+    'h': (0, 96, 96, 124, 102, 102, 102, 0),
+    'i': (0, 24, 0, 56, 24, 24, 60, 0),
+    'j': (0, 6, 0, 6, 6, 6, 6, 60),
+    'k': (0, 96, 96, 108, 120, 108, 102, 0),
+    'l': (0, 56, 24, 24, 24, 24, 60, 0),
+    'm': (0, 0, 102, 127, 127, 107, 99, 0),
+    'n': (0, 0, 124, 102, 102, 102, 102, 0),
+    'o': (0, 0, 60, 102, 102, 102, 60, 0),
+    'p': (0, 0, 124, 102, 102, 124, 96, 96),
+    'q': (0, 0, 62, 102, 102, 62, 6, 6),
+    'r': (0, 0, 124, 102, 96, 96, 96, 0),
+    's': (0, 0, 62, 96, 60, 6, 124, 0),
+    't': (0, 24, 126, 24, 24, 24, 14, 0),
+    'u': (0, 0, 102, 102, 102, 102, 62, 0),
+    'v': (0, 0, 102, 102, 102, 60, 24, 0),
+    'w': (0, 0, 99, 107, 127, 62, 54, 0),
+    'x': (0, 0, 102, 60, 24, 60, 102, 0),
+    'y': (0, 0, 102, 102, 102, 62, 12, 120),
+    'z': (0, 0, 126, 12, 24, 48, 126, 0),
+}
+EDGE_PAIRS = tuple((i, i+d) for i in range(64) for d in (1, 8)
+                   if (d == 1 and i % 8 != 7) or (d == 8 and i < 56))
+IMAGE_FORMATS = {'GIF', 'JPEG', 'PNG'}
+
+
+def image_pixels(image):
+    """Use the current Pillow API, with compatibility for older releases."""
+    getter = getattr(image, "get_flattened_data", None)
+    return getter() if getter is not None else image.getdata()
+
+
+def image_width(value):
+    width = int(value)
+    if not 1 <= width <= 256:
+        raise argparse.ArgumentTypeError("image width must be 1–256 characters")
+    return width
+
+
+def image_text(data, width=39):
+    pixel_width = width * 8
+    from PIL import Image, ImageEnhance, ImageFilter, ImageOps
+    from io import BytesIO
+    with Image.open(BytesIO(data)) as image:
+        if image.format not in IMAGE_FORMATS or image.width * image.height > 16000000:
+            raise ValueError('Unsupported image or image too large')
+        image.seek(0)
+        rgba = image.convert('RGBA')
+        background = Image.new('RGBA', rgba.size, 'black')
+        background.alpha_composite(rgba)
+        gray = ImageEnhance.Contrast(background.convert('L')).enhance(1.2)
+        # Stretch photographic tones while preserving sparse line art.
+        hist = gray.histogram()
+        total = sum(hist)
+        def percentile(q):
+            count = 0
+            for value, n in enumerate(hist):
+                count += n
+                if count >= total * q:
+                    return value
+            return 255
+        low, high = percentile(.02), percentile(.98)
+        photo = sum(n > 0 for n in hist) > 48 and sum(hist[16:240]) > total * .25
+        if not photo:
+            # Ignore decorative outer frames: sample an inset perimeter as well.
+            # Transparent pixels were composited on black; do not invert them.
+            w, h = gray.size
+            inset = min(max(1, round(min(w, h) * .08)), (min(w, h)-1)//2)
+            pixels = gray.load()
+            border = [pixels[x, y] for y in range(inset, h-inset)
+                      for x in range(inset, w-inset)
+                      if x in (inset, w-inset-1) or y in (inset, h-inset-1)]
+            if (border and rgba.getchannel('A').getextrema()[0] == 255
+                    and sum(v >= 128 for v in border) / len(border) >= .65
+                    and sum(hist[128:]) / total >= .5):
+                gray = ImageOps.invert(gray)
+        if not photo:
+            # Stretch contrast without thresholding away thin lettering.
+            gray = ImageOps.autocontrast(gray, cutoff=1)
+        if photo and high > low:
+            gray = gray.point([round(255 * (max(0, min(1, (v-low)/(high-low))) ** .85))
+                               for v in range(256)])
+        height = max(1, round(gray.height * pixel_width / gray.width))
+        if pixel_width * ((height + 7) // 8) * 8 > 16000000:
+            raise ValueError("Resized image too large")
+        gray = gray.resize((pixel_width, height), Image.Resampling.LANCZOS if photo else Image.Resampling.BICUBIC)
+        if photo:
+            # Smooth photographic detail at the character-cell scale.
+            gray = gray.filter(ImageFilter.GaussianBlur(2))
+            palette = [(char, sum(bin(row).count("1") for row in rows))
+                       for char, rows in GRAPHICS.items()
+                       if char in ' .,:;!+*#%@oOIlmwMWN=-']
+            peak = max(ink for _, ink in palette)
+            # Select one stable glyph per attainable density level.
+            ramp = []
+            for level in range(16):
+                char, ink = min(palette, key=lambda item: abs(item[1] - peak*level/15))
+                if not ramp or ramp[-1][0] != char:
+                    ramp.append((char, ink/peak))
+            small = gray.resize((width, (height + 7)//8), Image.Resampling.BOX)
+            values = list(image_pixels(small))
+            return '\n'.join(''.join(min(ramp, key=lambda item: abs(item[1]-v/255))[0]
+                                     for v in values[i:i+width])
+                             for i in range(0, len(values), width))
+        canvas = Image.new('L', (pixel_width, ((height + 7) // 8) * 8))
+        canvas.paste(gray, (0, 0))
+        pixels = canvas.load()
+        masks = [(char, tuple((row >> (7-x)) & 1 for row in rows for x in range(8)))
+                 for char, rows in GRAPHICS.items()
+                 if 0x20 <= ord(char) < 0x7f and char not in "`{|}~" and char != chr(92)]
+        max_ink = max(sum(mask) for _, mask in masks)
+        candidates = [(char, mask, 255*sum(mask)/max_ink) for char, mask in masks]
+        lines = []
+        for y in range(0, canvas.height, 8):
+            line = []
+            for col, x in enumerate(range(0, pixel_width, 8), 1):
+                block = [pixels[x+dx, y+dy] for dy in range(8) for dx in range(8)]
+                mean = sum(block) / 64
+                target = mean
+                if mean < 12 and max(block) < 48:
+                    line.append(' ')
+                    continue
+                def score(item):
+                    char, mask, tone = item
+                    # Match shape at the physical ink range, tone at the normalized range.
+                    scale = 1
+                    shape = sum((255*b-v*scale)**2 for b,v in zip(mask, block)) / 64
+                    density = (tone - target)**2
+                    edges = sum(((block[a]-block[b])*scale-255*(mask[a]-mask[b]))**2
+                                for a,b in EDGE_PAIRS) / len(EDGE_PAIRS)
+                    penalty = 650 if char.isalnum() and char not in "Il" else 0
+                    if max(block) - min(block) < 32:
+                        return .15*shape + .80*density + .05*edges + penalty
+                    return .60*shape + .15*(255*sum(mask)/64-mean)**2 + .25*edges + penalty
+                char, _, tone = min(candidates, key=score)
+                line.append(char)
+            lines.append(''.join(line))
+        return '\n'.join(lines)
+
+
 # Rebuild a small HTML subset suitable for retro line-mode browsers.
 class TextHTML(HTMLParser):
-    def __init__(self, petscii=False):
+    def __init__(self, petscii=False, image_links=None, base_url=""):
         super().__init__(convert_charrefs=True)
         self.petscii = petscii
+        self.image_links = image_links
+        self.image_urls = set()
+        self.base_url = base_url
+        self.anchor = None
         self.parts = []
         # Track suppressed elements and nesting of preformatted text.
         self.skip = []
@@ -391,7 +628,27 @@ class TextHTML(HTMLParser):
             if re.fullmatch(r'[0-9]+', label):
                 label = 'img' + label
             # Convert only the visible label, and escape it as HTML text.
-            self.parts.append('[' + html.escape(terminal_text(label or 'IMAGE', self.petscii), quote=False) + ']')
+            placeholder = '[' + html.escape(terminal_text(label or 'IMAGE', self.petscii), quote=False) + ']'
+            if self.image_links:
+                src = original(urljoin(self.base_url, attributes.get('src') or ''))
+                try:
+                    parsed = urlsplit(src)
+                    valid = bool(attributes.get('src')) and parsed.scheme in ('http', 'https') and parsed.hostname and not parsed.username and not parsed.password
+                except ValueError:
+                    valid = False
+                if valid:
+                    self.image_urls.add(src)
+                    if self.anchor is not None:
+                        if self.parts and self.parts[-1] == self.anchor:
+                            self.parts.pop()
+                        else:
+                            self.parts.append('</a>')
+                    href = html.escape(terminal_attribute(src, url=True), quote=True)
+                    self.parts.append(placeholder + '<a href="' + href + '"></a>')
+                    if self.anchor is not None:
+                        self.parts.append(self.anchor)
+                    return
+            self.parts.append(placeholder)
             return
         if tag not in TEXT_TAGS:
             return
@@ -407,7 +664,10 @@ class TextHTML(HTMLParser):
             if key in ('href', 'action') and re.match(r'^\s*(?:javascript|data|vbscript):', value, re.I):
                 continue
             out.append(' ' + key + '="' + html.escape(terminal_attribute(value, url=key in ('href', 'action')), quote=True).encode('ascii', 'xmlcharrefreplace').decode('ascii') + '"')
-        self.parts.append('<' + tag + ''.join(out) + '>')
+        opening = '<' + tag + ''.join(out) + '>'
+        self.parts.append(opening)
+        if tag == 'a' and self.image_links:
+            self.anchor = opening
         # Preserve line breaks inside preformatted text and textareas.
         if tag in ('pre', 'textarea'):
             self.pre_depth += 1
@@ -434,6 +694,8 @@ class TextHTML(HTMLParser):
             return
         if tag in TEXT_TAGS and tag not in ('br', 'hr', 'input'):
             self.parts.append('</' + tag + '>')
+            if tag == 'a':
+                self.anchor = None
             if tag in ('pre', 'textarea'):
                 self.pre_depth = max(0, self.pre_depth - 1)
 
@@ -448,7 +710,7 @@ class TextHTML(HTMLParser):
 
 
 # Decode the archived document before feeding the textmode parser.
-def textmode_html(data, headers, petscii=False):
+def textmode_html(data, headers, petscii=False, image_links=None, base_url="", image_callback=None):
     # Prefer the HTTP charset, then inspect an early HTML meta declaration.
     charset = headers.get_content_charset()
     if not charset:
@@ -459,15 +721,17 @@ def textmode_html(data, headers, petscii=False):
     except (UnicodeError, LookupError):
         text = data.decode(charset or 'cp1252', errors='replace') if charset and charset.lower() in ('utf-8', 'utf8') else data.decode('cp1252', errors='replace')
     # Serialize the retained markup and converted text as ASCII bytes.
-    parser = TextHTML(petscii)
+    parser = TextHTML(petscii, image_links, base_url)
     parser.feed(text)
     parser.close()
+    if image_callback:
+        image_callback(parser.image_urls)
     return ''.join(parser.parts).encode('ascii')
 
 # Serve plain HTTP/1.0 to clients that do not support modern HTTPS.
 class Proxy(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.0'
-    server_version = 'TimeBackProxy/1.0.8'
+    server_version = 'TimeBackProxy/1.1.20'
     sys_version = ''
 
     def do_GET(self):
@@ -489,11 +753,24 @@ class Proxy(BaseHTTPRequestHandler):
         self.send_header('Content-Length', '0')
         self.end_headers()
 
+    def serve_glyph_test(self):
+        data = self.server.glyph_test_page
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/html; charset=us-ascii')
+        self.send_header('Content-Length', str(len(data)))
+        self.send_header('Connection', 'close')
+        self.end_headers()
+        if self.command != 'HEAD':
+            self.wfile.write(data)
+
     def serve_archive(self):
         # Log the incoming request immediately, before any potentially slow upstream operation.
         self.log_message("Client request: %s", self.requestline)
         self.close_connection = True
         try:
+            if getattr(self.server.options, "glyph_test", None) is not None:
+                self.serve_glyph_test()
+                return
             # Accept both absolute proxy URLs and origin-form requests with a Host header.
             url = self.path
             if url.startswith('/'):
@@ -536,7 +813,46 @@ class Proxy(BaseHTTPRequestHandler):
             if date != args.date and REPLAY.match(upstream):
                 self.log_message("Using remembered snapshot: %s", date)
             self.log_message("Archive request: %s", upstream)
-            response, redirect = fetch(upstream, self.command, args.timeout, self.log_message)
+            # Legacy browsers may omit Referer when following an image anchor.
+            image_page = cache.image_page(url)
+            is_image = bool(image_page or re.search(r'\.(?:gif|jpe?g|png)$', p.path, re.I))
+            accept = self.headers.get('Accept')
+            if is_image:
+                # The proxy decodes these formats even if the retro client cannot.
+                accept = 'image/png, image/jpeg, image/gif, image/jpg;q=0.9, */*;q=0.1'
+                self.log_message('Image Accept: %s', accept)
+            if accept and any(ord(c) < 32 or ord(c) > 255 for c in accept):
+                accept = None
+            referer = self.headers.get('Referer')
+            if not referer:
+                referer = image_page[0] if image_page else None
+                if referer:
+                    self.log_message('Image Referer inferred: %s', referer)
+            if is_image and domain(urlsplit(upstream).hostname or '', 'oocities.org'):
+                # OoCities hotlink protection requires an archive-side HTTPS Referer.
+                archived = image_page[1] if image_page else None
+                if archived and domain(urlsplit(archived).hostname or '', 'oocities.org'):
+                    referer = archived
+                elif referer:
+                    try:
+                        rp = urlsplit(referer)
+                        if rp.scheme in ('http', 'https') and not rp.username and not rp.password and any(domain(rp.hostname or '', h) for h in ('geocities.com', 'oocities.org', 'oocities.com')):
+                            referer = archive_url(referer, date, 'oocities')
+                    except ValueError:
+                        referer = None
+            if referer:
+                try:
+                    rp = urlsplit(referer)
+                    if rp.scheme not in ('http', 'https') or not rp.hostname or rp.username or rp.password or any(ord(c) < 32 or ord(c) > 255 for c in referer):
+                        referer = None
+                except ValueError:
+                    referer = None
+            if is_image and not referer:
+                # Use the image directory when no parent page is known.
+                base = upstream if domain(urlsplit(upstream).hostname or '', 'oocities.org') else url
+                referer = urljoin(base, './')
+                self.log_message('Image Referer directory fallback: %s', referer)
+            response, redirect = fetch(upstream, self.command, args.timeout, self.log_message, referer, accept)
             # Retry a missing Wayback replay using a validated nearby capture when available.
             if not redirect and response.code == 404 and REPLAY.match(upstream):
                 self.log_message('Snapshot missing; looking for nearest capture: %s', url)
@@ -544,7 +860,7 @@ class Proxy(BaseHTTPRequestHandler):
                 if fallback and fallback not in (upstream, response.geturl()):
                     self.log_message('Retrying nearest snapshot: %s', fallback)
                     response.close()
-                    response, redirect = fetch(fallback, self.command, args.timeout, self.log_message)
+                    response, redirect = fetch(fallback, self.command, args.timeout, self.log_message, referer, accept)
             with response:
                 # Remember redirect targets before the browser reconnects, and
                 # successful replay captures after internal redirects/fallbacks.
@@ -562,6 +878,7 @@ class Proxy(BaseHTTPRequestHandler):
                 # Read upstream metadata before buffering and transforming the response body.
                 status = response.code
                 ctype = response.headers.get('Content-Type', 'application/octet-stream')
+                self.log_message('Upstream response: %s %s %s', status, ctype, response.geturl())
                 encoding = response.headers.get('Content-Encoding', 'identity').lower()
                 if encoding != 'identity':
                     raise ValueError('Unexpected compressed archive response')
@@ -586,17 +903,34 @@ class Proxy(BaseHTTPRequestHandler):
                 # Apply optional HTML simplification and display glyph conversion.
                 if (getattr(args, 'textmode', False) and self.command == 'GET'
                         and ctype.split(';')[0].strip().lower() in ('text/html', 'application/xhtml+xml')):
-                    data = textmode_html(data, response.headers, getattr(args, 'petscii', False))
+                    data = textmode_html(data, response.headers, getattr(args, 'petscii', False), True, original(response.geturl()) if REPLAY.match(response.geturl()) else url,
+                                         lambda urls: cache.register_images(urls, url, generation, response.geturl()))
                     ctype = 'text/html; charset=us-ascii'
+                # Convert only an explicitly requested image response, never embedded images.
+                image_response = False
+                if (getattr(args, 'img_to_text', None) and self.command == 'GET'
+                        and status == 200 and (ctype.split(';')[0].strip().lower() in
+                        ('image/gif', 'image/jpeg', 'image/jpg', 'image/png') or
+                        (ctype.split(';')[0].strip().lower() == 'application/octet-stream' and
+                         data.startswith((b'GIF87a', b'GIF89a', b'\xff\xd8', b'\x89PNG\r\n\x1a\n'))))):
+                    try:
+                        art = image_text(data, args.img_to_text)
+                    except (OSError, ValueError, SyntaxError) as exc:
+                        art = 'Image conversion failed.'
+                        self.log_message('Image conversion failed: %s', exc)
+                    data = ('<html><body><pre>' + html.escape(art, quote=False) + '</pre></body></html>').encode('ascii')
+                    # Image output uses only seven-bit printable bytes.
+                    ctype = 'text/html; charset=us-ascii'
+                    image_response = True
                 # Insert the actual capture date only on successful HTML GET responses.
                 if (getattr(args, 'info', False) and self.command == 'GET'
                         and status == 200 and ctype.split(';')[0].strip().lower() == 'text/html'):
                     data = prepend_snapshot_info(data, response)
                 # Normalize retained line endings to CRLF without doubling existing CRLF pairs.
-                if getattr(args, 'textmode', False) and ctype == 'text/html; charset=us-ascii':
+                if getattr(args, 'textmode', False) and (image_response or ctype == 'text/html; charset=us-ascii'):
                     data = data.replace(b'\r\n', b'\n').replace(b'\r', b'\n').replace(b'\n', b'\r\n')
                 # Remember successful HTML pages for the snapshot command redirect.
-                if status == 200 and self.command == 'GET' and ctype.split(';')[0].strip().lower() in ('text/html', 'application/xhtml+xml'):
+                if not image_response and status == 200 and self.command == 'GET' and ctype.split(';')[0].strip().lower() in ('text/html', 'application/xhtml+xml'):
                     cache.loaded(url, generation)
                 # Generate response headers after all body transformations so the byte count is accurate.
                 self.send_response(status)
@@ -631,9 +965,34 @@ def parse_date(value):
 
 
 # Parse command-line options and start the threaded HTTP server.
+def glyph_test_page(filename, width=39):
+    from PIL import Image, ImageDraw
+    from io import BytesIO
+    if filename:
+        with open(filename, 'rb') as f:
+            data = f.read(LIMIT + 1)
+        if len(data) > LIMIT:
+            raise ValueError('Sample image too large')
+    else:
+        image = Image.new('L', (312, 160), 0)
+        draw = ImageDraw.Draw(image)
+        draw.rectangle((8, 8, 95, 78), outline=255, width=3)
+        draw.ellipse((112, 8, 190, 78), fill=255)
+        draw.polygon([(210, 78), (255, 8), (303, 78)], outline=255, width=3)
+        for x in range(312):
+            draw.line((x, 92, x, 119), fill=round(x * 255 / 311))
+        for x in range(0, 312, 16):
+            draw.line((x, 130, min(x+15,311), 159), fill=255, width=2)
+        buf = BytesIO()
+        image.save(buf, format='PNG')
+        data = buf.getvalue()
+    art = image_text(data, width)
+    return ('<html><body><pre>' + html.escape(art, quote=False).replace('\n', '\r\n') + '</pre></body></html>').encode('ascii')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--version', action='version', version='TimeBackProxy 1.0.8')
+    parser.add_argument('--version', action='version', version='TimeBackProxy 1.1.20')
     parser.add_argument('--host', default='127.0.0.1')
     parser.add_argument('--port', type=int, default=8888)
     parser.add_argument('--date', type=parse_date, default='1999')
@@ -642,7 +1001,22 @@ def main():
     parser.add_argument('--info', action='store_true', help='Show actual Wayback capture date and time (UTC) on HTML pages with a valid capture timestamp')
     parser.add_argument('--textmode', action='store_true', help='Simplify HTML for ASCII terminals, removing images, scripts and styling')
     parser.add_argument('--petscii', action='store_true', help='Use PETSCII-compatible display glyph substitutions (requires --textmode)')
+    parser.add_argument('--img-to-text', dest='img_to_text', nargs='?', const=39, type=image_width, metavar='WIDTH', help='Convert opened GIF/JPEG/PNG links to character art (default width 39; 1–256 columns; requires --textmode, --petscii and Pillow outside glyph tests)')
+    parser.add_argument('--glyph-test', nargs='?', const='', metavar='IMAGE', help='Return a converted sample image for every request (optional GIF/JPEG/PNG file)')
     args = parser.parse_args()
+    test_page = None
+    if args.glyph_test is not None:
+        try:
+            test_page = glyph_test_page(args.glyph_test, args.img_to_text or 39)
+        except (ImportError, OSError, ValueError, SyntaxError) as exc:
+            parser.error(f'Glyph test: {exc}')
+    if args.img_to_text is not None and args.glyph_test is None:
+        if not (args.petscii and args.textmode):
+            parser.error('--img-to-text requires --petscii and --textmode')
+        try:
+            from PIL import Image
+        except ImportError:
+            parser.error('--img-to-text requires Pillow: python3 -m pip install Pillow')
     # PETSCII substitutions are only supported by the textmode parser.
     if args.petscii and not args.textmode:
         parser.error('--petscii requires --textmode')
@@ -651,9 +1025,12 @@ def main():
     # Attach shared configuration and snapshot state before accepting requests.
     with ThreadingHTTPServer((args.host, args.port), Proxy) as server:
         server.options = args
+        server.glyph_test_page = test_page
+        if test_page is not None:
+            print("Glyph test enabled: all requests return the sample image", flush=True)
         server.snapshots = SnapshotCache()
         print('Turn back time. Browse the past.', flush=True)
-        print(f'TimeBackProxy 1.0.8 on {args.host}:{args.port}, date={args.date}, source={args.source}', flush=True)
+        print(f'TimeBackProxy 1.1.20 on {args.host}:{args.port}, date={args.date}, source={args.source}', flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:
